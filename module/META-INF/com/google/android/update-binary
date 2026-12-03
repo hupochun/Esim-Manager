@@ -1,0 +1,134 @@
+#!/sbin/sh
+umask 022
+
+OUTFD="${2:-}"
+ZIPFILE="${3:-}"
+
+if [ -z "${BOOTMODE:-}" ]; then
+  if ps 2>/dev/null | grep -q '[z]ygote'; then
+    BOOTMODE=true
+  else
+    BOOTMODE=false
+  fi
+  export BOOTMODE
+fi
+
+is_uint() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+ui_print() {
+  if [ "$BOOTMODE" = "false" ] && is_uint "$OUTFD"; then
+    printf 'ui_print %s\nui_print\n' "$1" >&"$OUTFD"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+if [ "${ESIM_STANDALONE_INSTALLER:-0}" != "1" ] && [ -f /data/adb/magisk/util_functions.sh ]; then
+  if [ "$BOOTMODE" = "false" ]; then
+    mount /data 2>/dev/null || true
+  fi
+  . /data/adb/magisk/util_functions.sh
+  if command -v install_module >/dev/null 2>&1; then
+    install_module
+    exit 0
+  fi
+fi
+
+# Standalone POSIX ash fallback installer (Magisk recovery fallback & sandbox tests)
+TMP_WORK="${TMPDIR:-/tmp}/esim_install.$$"
+mkdir -p "$TMP_WORK"
+
+abort() {
+  ui_print "$1"
+  rm -rf "$TMP_WORK"
+  exit 1
+}
+
+set_perm() {
+  _target="$1"
+  _uid="$2"
+  _gid="$3"
+  _mode="$4"
+  _ctx="${5:-}"
+  if [ "$(id -u)" -eq 0 ]; then
+    chown "$_uid:$_gid" "$_target" 2>/dev/null || true
+  fi
+  chmod "$_mode" "$_target" || abort "! chmod $_mode $_target failed"
+  if [ -n "$_ctx" ] && [ "$(id -u)" -eq 0 ] && command -v chcon >/dev/null 2>&1; then
+    chcon "$_ctx" "$_target" 2>/dev/null || true
+  fi
+}
+
+set_perm_recursive() {
+  _dir="$1"
+  _uid="$2"
+  _gid="$3"
+  _dmode="$4"
+  _fmode="$5"
+  _ctx="${6:-}"
+  if [ ! -e "$_dir" ]; then
+    return 0
+  fi
+  find "$_dir" -type d | while IFS= read -r _d; do
+    set_perm "$_d" "$_uid" "$_gid" "$_dmode" "$_ctx"
+  done
+  find "$_dir" -type f | while IFS= read -r _f; do
+    set_perm "$_f" "$_uid" "$_gid" "$_fmode" "$_ctx"
+  done
+}
+
+[ -n "$ZIPFILE" ] && [ -f "$ZIPFILE" ] || abort "! Missing ZIPFILE: $ZIPFILE"
+
+unzip -qo "$ZIPFILE" 'module.prop' -d "$TMP_WORK" || abort "! Failed to extract module.prop"
+MODID=$(sed -n 's/^id=//p' "$TMP_WORK/module.prop" | head -n 1 | tr -d '\r')
+[ -n "$MODID" ] || abort "! Invalid module.prop: missing id"
+
+MODPATH="${MODPATH:-/data/adb/modules_update/$MODID}"
+export MODPATH ZIPFILE OUTFD
+
+if [ -z "${API:-}" ] && command -v getprop >/dev/null 2>&1; then
+  API=$(getprop ro.build.version.sdk 2>/dev/null || true)
+fi
+if [ -z "${ARCH:-}" ]; then
+  _abi=""
+  if command -v getprop >/dev/null 2>&1; then
+    _abi=$(getprop ro.product.cpu.abi 2>/dev/null || true)
+  fi
+  [ -n "$_abi" ] || _abi=$(uname -m 2>/dev/null || true)
+  case "$_abi" in
+    arm64-v8a|aarch64|arm64) ARCH="arm64"; IS64BIT="${IS64BIT:-true}" ;;
+    armeabi-v7a|armeabi|armv7*|arm) ARCH="arm"; IS64BIT="${IS64BIT:-false}" ;;
+    x86_64|amd64|x64) ARCH="x64"; IS64BIT="${IS64BIT:-true}" ;;
+    x86|i386|i686) ARCH="x86"; IS64BIT="${IS64BIT:-false}" ;;
+    *) ARCH="$_abi" ;;
+  esac
+fi
+export ARCH IS64BIT API
+
+SKIPUNZIP="${SKIPUNZIP:-0}"
+if unzip -l "$ZIPFILE" 'customize.sh' >/dev/null 2>&1; then
+  unzip -qo "$ZIPFILE" 'customize.sh' -d "$TMP_WORK" || abort "! Failed to extract customize.sh"
+  if grep -q '^SKIPUNZIP=1$' "$TMP_WORK/customize.sh" 2>/dev/null; then
+    SKIPUNZIP=1
+  fi
+fi
+
+mkdir -p "$MODPATH"
+if [ "$SKIPUNZIP" != "1" ]; then
+  unzip -qo "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" || abort "! Failed to extract module archive"
+  CUSTOMIZE_SCRIPT="$MODPATH/customize.sh"
+else
+  CUSTOMIZE_SCRIPT="$TMP_WORK/customize.sh"
+fi
+
+if [ -f "$CUSTOMIZE_SCRIPT" ]; then
+  . "$CUSTOMIZE_SCRIPT"
+fi
+
+rm -rf "$TMP_WORK"
+exit 0

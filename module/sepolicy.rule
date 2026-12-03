@@ -1,0 +1,3 @@
+# Esim-Manager SELinux live rules (Magisk / KernelSU / APatch magiskpolicy syntax)
+# esim-managerd runs inside the root manager privileged domain (magisk / su / apatch).
+# Keep rules restricted to universal AOSP base types to remain cross-device safe.

@@ -1,0 +1,6 @@
+id=esim_manager
+name=eSIM Manager
+version=v0.1.0
+versionCode=100
+author=Esim-Manager
+description=Universal OpenEUICC eSIM, SMS, Call & Remote WebUI daemon for APatch, KernelSU, and Magisk

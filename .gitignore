@@ -1,0 +1,23 @@
+# Build outputs & release archives
+/dist/
+
+# Frontend dependencies & Vite staging output
+# (Synced production bundles in internal/server/dist/ and module/webroot/ stay tracked
+#  so fresh clones can run `go test ./...` and `make build` without Node/pnpm first.)
+web/node_modules/
+web/dist/
+
+# OS & editor junk
+.DS_Store
+._*
+Thumbs.db
+
+# Python bytecode & test caches
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Logs & temporary files
+*.log
+*.tmp
