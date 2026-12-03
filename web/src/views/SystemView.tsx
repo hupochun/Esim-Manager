@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BellRing,
   Cpu,
   FlaskConical,
   Globe,
@@ -12,14 +13,30 @@ import {
   PhoneOff,
   RefreshCw,
   Save,
+  Send,
   Server,
   Shield,
+  Trash2,
 } from 'lucide-react';
-import { api, isLoopbackHost } from '../api/client';
+import { api, ApiError, isLoopbackHost } from '../api/client';
 import { useI18n } from '../i18n/translations';
-import type { CallInfo, HealthStatus, SettingsView, SystemStatus } from '../types/domain';
-import { formatUptime } from '../utils/qrDecoder';
+import type {
+  CallInfo,
+  HealthStatus,
+  SettingsView,
+  SystemStatus,
+  WeComMsgType,
+  WeComPushStatus,
+} from '../types/domain';
+import { formatDateTime, formatUptime } from '../utils/qrDecoder';
 import { useToast } from '../components/ToastHost';
+
+function parseCommaList(input: string): string[] {
+  return input
+    .split(/[,，\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 function splitHostPort(listenAddr: string): { host: string; port: number } {
   const trimmed = listenAddr.trim();
@@ -80,6 +97,22 @@ export const SystemView: React.FC<SystemViewProps> = ({
   const [autoDelNotif, setAutoDelNotif] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
 
+  // WeCom Bot SMS Push state
+  const [wecomEnabled, setWecomEnabled] = useState(false);
+  const [wecomWebhookInput, setWecomWebhookInput] = useState('');
+  const [wecomClearWebhook, setWecomClearWebhook] = useState(false);
+  const [wecomMsgType, setWecomMsgType] = useState<WeComMsgType>('markdown');
+  const [wecomDeviceName, setWecomDeviceName] = useState('');
+  const [wecomIncludeSimInfo, setWecomIncludeSimInfo] = useState(true);
+  const [wecomKeywordsInput, setWecomKeywordsInput] = useState('');
+  const [wecomMentionedInput, setWecomMentionedInput] = useState('');
+  const [wecomMentionedMobileInput, setWecomMentionedMobileInput] = useState('');
+  const [wecomRetryCount, setWecomRetryCount] = useState(3);
+  const [wecomStatus, setWecomStatus] = useState<WeComPushStatus | null>(null);
+  const [loadingWecomStatus, setLoadingWecomStatus] = useState(false);
+  const [savingWecom, setSavingWecom] = useState(false);
+  const [testingWecom, setTestingWecom] = useState(false);
+
   // Change password state
   const [curPassword, setCurPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -97,6 +130,18 @@ export const SystemView: React.FC<SystemViewProps> = ({
 
   const isMockMode = Boolean(health?.mockMode || systemStatus?.mockMode);
 
+  const loadWecomStatus = useCallback(async () => {
+    setLoadingWecomStatus(true);
+    try {
+      const st = await api.getWeComPushStatus();
+      setWecomStatus(st);
+    } catch {
+      // endpoint may be unavailable on older daemons
+    } finally {
+      setLoadingWecomStatus(false);
+    }
+  }, []);
+
   const loadSettings = useCallback(async () => {
     try {
       const s = await api.getSettings();
@@ -111,6 +156,19 @@ export const SystemView: React.FC<SystemViewProps> = ({
       setSessionTtl(s.sessionTtlMinutes || 1440);
       setAutoSendNotif(s.autoSendNotifications);
       setAutoDelNotif(s.autoDeleteNotificationsAfterSend);
+
+      if (s.wecomPush) {
+        setWecomEnabled(s.wecomPush.enabled);
+        setWecomWebhookInput('');
+        setWecomClearWebhook(false);
+        setWecomMsgType(s.wecomPush.msgType === 'text' ? 'text' : 'markdown');
+        setWecomDeviceName(s.wecomPush.deviceName ?? '');
+        setWecomIncludeSimInfo(s.wecomPush.includeSimInfo);
+        setWecomKeywordsInput((s.wecomPush.filterKeywords ?? []).join(', '));
+        setWecomMentionedInput((s.wecomPush.mentionedList ?? []).join(', '));
+        setWecomMentionedMobileInput((s.wecomPush.mentionedMobileList ?? []).join(', '));
+        setWecomRetryCount(s.wecomPush.retryCount ?? 3);
+      }
     } catch (err) {
       pushToast({ kind: 'error', title: err instanceof Error ? err.message : String(err) });
     }
@@ -118,7 +176,8 @@ export const SystemView: React.FC<SystemViewProps> = ({
 
   useEffect(() => {
     void loadSettings();
-  }, [loadSettings]);
+    void loadWecomStatus();
+  }, [loadSettings, loadWecomStatus]);
 
   useEffect(() => {
     if (activeCall?.callId) {
@@ -154,6 +213,75 @@ export const SystemView: React.FC<SystemViewProps> = ({
       pushToast({ kind: 'error', title: err instanceof Error ? err.message : String(err) });
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleSaveWecom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingWecom(true);
+    try {
+      const trimmedUrl = wecomWebhookInput.trim();
+      const clampedRetry = Math.max(0, Math.min(5, Math.round(wecomRetryCount)));
+      const updated = await api.updateSettings({
+        wecomPush: {
+          enabled: wecomEnabled,
+          ...(trimmedUrl ? { webhookUrl: trimmedUrl } : {}),
+          ...(wecomClearWebhook && !trimmedUrl ? { clearWebhook: true } : {}),
+          msgType: wecomMsgType,
+          includeSimInfo: wecomIncludeSimInfo,
+          deviceName: wecomDeviceName.trim(),
+          filterKeywords: parseCommaList(wecomKeywordsInput),
+          mentionedList: parseCommaList(wecomMentionedInput),
+          mentionedMobileList: parseCommaList(wecomMentionedMobileInput),
+          retryCount: clampedRetry,
+        },
+      });
+      setSettings(updated);
+      setWecomWebhookInput('');
+      setWecomClearWebhook(false);
+      pushToast({ kind: 'success', title: t('wecomSavedToast') });
+      await loadWecomStatus();
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : undefined;
+      pushToast({
+        kind: 'error',
+        title: err instanceof Error ? err.message : String(err),
+        detail,
+      });
+    } finally {
+      setSavingWecom(false);
+    }
+  };
+
+  const handleTestWecom = async () => {
+    setTestingWecom(true);
+    try {
+      const trimmedUrl = wecomWebhookInput.trim();
+      const mentioned = parseCommaList(wecomMentionedInput);
+      const mobiles = parseCommaList(wecomMentionedMobileInput);
+      const res = await api.testWeComPush({
+        ...(trimmedUrl ? { webhookUrl: trimmedUrl } : {}),
+        msgType: wecomMsgType,
+        deviceName: wecomDeviceName.trim() || undefined,
+        ...(mentioned.length > 0 ? { mentionedList: mentioned } : {}),
+        ...(mobiles.length > 0 ? { mentionedMobileList: mobiles } : {}),
+      });
+      pushToast({
+        kind: 'success',
+        title: t('wecomTestOk', { ms: res.latencyMs ?? 0 }),
+        detail: res.errmsg ? `errcode=${res.errcode} (${res.errmsg})` : undefined,
+      });
+      await loadWecomStatus();
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : undefined;
+      pushToast({
+        kind: 'error',
+        title: err instanceof Error ? err.message : String(err),
+        detail,
+      });
+      await loadWecomStatus();
+    } finally {
+      setTestingWecom(false);
     }
   };
 
@@ -518,6 +646,249 @@ export const SystemView: React.FC<SystemViewProps> = ({
           </form>
         </section>
       </div>
+
+      {/* WeCom Group Robot Webhook SMS Push Card */}
+      <section className="card stack-md">
+        <div className="row-between wrap-gap">
+          <div className="row-gap-xs">
+            <BellRing size={19} className="accent-icon" />
+            <div>
+              <h2 className="card-title">{t('wecomTitle')}</h2>
+              <div className="muted-sm">{t('wecomSubtitle')}</div>
+            </div>
+          </div>
+
+          <div className="row-gap-xs wrap-gap">
+            <span
+              className={`badge ${
+                wecomStatus?.enabled ?? settings?.wecomPush?.enabled
+                  ? 'badge-success'
+                  : 'badge-neutral'
+              }`}
+            >
+              {wecomStatus?.enabled ?? settings?.wecomPush?.enabled
+                ? t('wecomStatusOn')
+                : t('wecomStatusOff')}
+            </span>
+            <span
+              className={`badge ${
+                wecomStatus?.webhookConfigured ?? settings?.wecomPush?.webhookConfigured
+                  ? 'badge-info'
+                  : 'badge-neutral'
+              }`}
+            >
+              {wecomStatus?.webhookConfigured ?? settings?.wecomPush?.webhookConfigured
+                ? t('wecomStatusConfigured')
+                : t('wecomStatusUnconfigured')}
+            </span>
+            {wecomStatus && (
+              <>
+                <span className="badge badge-neutral mono">
+                  {t('wecomStatusSent', { count: wecomStatus.sentCount })}
+                </span>
+                <span
+                  className={`badge mono ${
+                    wecomStatus.failedCount > 0 ? 'badge-danger' : 'badge-neutral'
+                  }`}
+                >
+                  {t('wecomStatusFailed', { count: wecomStatus.failedCount })}
+                </span>
+              </>
+            )}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => void loadWecomStatus()}
+              disabled={loadingWecomStatus}
+              title={t('refresh')}
+            >
+              <RefreshCw size={14} className={loadingWecomStatus ? 'spin' : ''} />
+            </button>
+          </div>
+        </div>
+
+        {(wecomStatus?.lastSuccessAt || wecomStatus?.lastError) && (
+          <div className="stack-xs">
+            {wecomStatus.lastSuccessAt && (
+              <div className="muted-xs mono">
+                {t('wecomStatusLastOk', { time: formatDateTime(wecomStatus.lastSuccessAt) })}
+              </div>
+            )}
+            {wecomStatus.lastError && (
+              <div className="banner banner-danger text-xs">
+                <AlertTriangle size={15} />
+                <div>
+                  <div>{t('wecomStatusLastErr', { err: wecomStatus.lastError })}</div>
+                  {wecomStatus.lastErrorAt && (
+                    <div className="mono opacity-80">
+                      {formatDateTime(wecomStatus.lastErrorAt)}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <form onSubmit={handleSaveWecom} className="stack-md">
+          <label className="checkbox-row font-medium">
+            <input
+              type="checkbox"
+              checked={wecomEnabled}
+              onChange={(e) => setWecomEnabled(e.target.checked)}
+            />
+            <span>{t('wecomEnabled')}</span>
+          </label>
+
+          <div className="stack-xs">
+            <label className="field-label">{t('wecomWebhookLabel')}</label>
+            <div className="row-gap-xs wrap-gap">
+              <input
+                type="url"
+                className="text-input mono flex-1"
+                value={wecomWebhookInput}
+                onChange={(e) => {
+                  setWecomWebhookInput(e.target.value);
+                  if (e.target.value.trim()) setWecomClearWebhook(false);
+                }}
+                placeholder={
+                  settings?.wecomPush?.webhookUrlMasked || t('wecomWebhookPlaceholder')
+                }
+              />
+              {settings?.wecomPush?.webhookConfigured && !wecomWebhookInput.trim() && (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    wecomClearWebhook ? 'btn-secondary' : 'btn-danger-outline'
+                  }`}
+                  onClick={() => setWecomClearWebhook((v) => !v)}
+                >
+                  <Trash2 size={14} />
+                  <span>
+                    {wecomClearWebhook ? t('wecomUndoClear') : t('wecomClearWebhook')}
+                  </span>
+                </button>
+              )}
+            </div>
+            {wecomClearWebhook ? (
+              <div className="text-warn text-xs">{t('wecomWebhookClearPending')}</div>
+            ) : (
+              settings?.wecomPush?.webhookConfigured &&
+              settings.wecomPush.webhookUrlMasked && (
+                <div className="muted-xs mono">
+                  {t('wecomWebhookMaskedHint', {
+                    masked: settings.wecomPush.webhookUrlMasked,
+                  })}
+                </div>
+              )
+            )}
+          </div>
+
+          <div className="form-grid-2">
+            <div>
+              <label className="field-label">{t('wecomMsgTypeLabel')}</label>
+              <select
+                className="select-input"
+                value={wecomMsgType}
+                onChange={(e) =>
+                  setWecomMsgType(e.target.value === 'text' ? 'text' : 'markdown')
+                }
+              >
+                <option value="markdown">{t('wecomMsgMarkdown')}</option>
+                <option value="text">{t('wecomMsgText')}</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="field-label">{t('wecomDeviceNameLabel')}</label>
+              <input
+                type="text"
+                className="text-input"
+                value={wecomDeviceName}
+                onChange={(e) => setWecomDeviceName(e.target.value)}
+                placeholder={t('wecomDeviceNamePlaceholder')}
+              />
+            </div>
+
+            <div>
+              <label className="field-label">{t('wecomKeywordsLabel')}</label>
+              <input
+                type="text"
+                className="text-input"
+                value={wecomKeywordsInput}
+                onChange={(e) => setWecomKeywordsInput(e.target.value)}
+                placeholder={t('wecomKeywordsPlaceholder')}
+              />
+            </div>
+
+            <div>
+              <label className="field-label">{t('wecomRetryLabel')}</label>
+              <input
+                type="number"
+                min={0}
+                max={5}
+                className="text-input mono"
+                value={wecomRetryCount}
+                onChange={(e) => setWecomRetryCount(Number(e.target.value))}
+              />
+            </div>
+          </div>
+
+          {wecomMsgType === 'text' && (
+            <div className="form-grid-2">
+              <div>
+                <label className="field-label">{t('wecomMentionedListLabel')}</label>
+                <input
+                  type="text"
+                  className="text-input mono"
+                  value={wecomMentionedInput}
+                  onChange={(e) => setWecomMentionedInput(e.target.value)}
+                  placeholder="@all"
+                />
+              </div>
+              <div>
+                <label className="field-label">{t('wecomMentionedMobileLabel')}</label>
+                <input
+                  type="text"
+                  className="text-input mono"
+                  value={wecomMentionedMobileInput}
+                  onChange={(e) => setWecomMentionedMobileInput(e.target.value)}
+                  placeholder="13800138000"
+                />
+              </div>
+            </div>
+          )}
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={wecomIncludeSimInfo}
+              onChange={(e) => setWecomIncludeSimInfo(e.target.checked)}
+            />
+            <span>{t('wecomIncludeSimInfo')}</span>
+          </label>
+
+          <div className="row-end wrap-gap pt-xs border-top">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={
+                testingWecom ||
+                (!wecomWebhookInput.trim() && !settings?.wecomPush?.webhookConfigured)
+              }
+              onClick={() => void handleTestWecom()}
+            >
+              <Send size={15} />
+              <span>{testingWecom ? t('wecomTesting') : t('wecomTestBtn')}</span>
+            </button>
+
+            <button type="submit" className="btn btn-primary" disabled={savingWecom}>
+              <Save size={15} />
+              <span>{savingWecom ? t('saving') : t('wecomSaveBtn')}</span>
+            </button>
+          </div>
+        </form>
+      </section>
 
       {/* Developer / Mock Simulator Panel (ONLY rendered when mockMode === true) */}
       {isMockMode && (

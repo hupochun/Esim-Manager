@@ -57,47 +57,50 @@ type AudioConfig struct {
 }
 
 type Config struct {
-	ListenAddr                       string      `json:"listenAddr"`
-	RuntimeDir                       string      `json:"runtimeDir"`
-	TLS                              TLSConfig   `json:"tls"`
-	Auth                             AuthConfig  `json:"auth"`
-	TrustedProxies                   []string    `json:"trustedProxies,omitempty"`
-	AllowedOrigins                   []string    `json:"allowedOrigins,omitempty"`
-	AutoSendNotifications            bool        `json:"autoSendNotifications"`
-	AutoDeleteNotificationsAfterSend bool        `json:"autoDeleteNotificationsAfterSend"`
-	CustomISDRs                      []string    `json:"customIsdrAids,omitempty"`
-	UIPrefs                          UIPrefs     `json:"uiPrefs"`
-	AudioConfig                      AudioConfig `json:"audioConfig"`
+	ListenAddr                       string          `json:"listenAddr"`
+	RuntimeDir                       string          `json:"runtimeDir"`
+	TLS                              TLSConfig       `json:"tls"`
+	Auth                             AuthConfig      `json:"auth"`
+	TrustedProxies                   []string        `json:"trustedProxies,omitempty"`
+	AllowedOrigins                   []string        `json:"allowedOrigins,omitempty"`
+	AutoSendNotifications            bool            `json:"autoSendNotifications"`
+	AutoDeleteNotificationsAfterSend bool            `json:"autoDeleteNotificationsAfterSend"`
+	CustomISDRs                      []string        `json:"customIsdrAids,omitempty"`
+	UIPrefs                          UIPrefs         `json:"uiPrefs"`
+	AudioConfig                      AudioConfig     `json:"audioConfig"`
+	WeComPush                        WeComPushConfig `json:"wecomPush"`
 }
 
 // SettingsView is the redacted configuration DTO returned by GET /api/v1/settings.
 type SettingsView struct {
-	ListenAddr                       string      `json:"listenAddr"`
-	RuntimeDir                       string      `json:"runtimeDir"`
-	TLS                              TLSConfig   `json:"tls"`
-	SessionTTLMinutes                int         `json:"sessionTtlMinutes"`
-	PasswordInitialized              bool        `json:"passwordInitialized"`
-	TrustedProxies                   []string    `json:"trustedProxies,omitempty"`
-	AllowedOrigins                   []string    `json:"allowedOrigins,omitempty"`
-	AutoSendNotifications            bool        `json:"autoSendNotifications"`
-	AutoDeleteNotificationsAfterSend bool        `json:"autoDeleteNotificationsAfterSend"`
-	CustomISDRs                      []string    `json:"customIsdrAids,omitempty"`
-	UIPrefs                          UIPrefs     `json:"uiPrefs"`
-	AudioConfig                      AudioConfig `json:"audioConfig"`
+	ListenAddr                       string        `json:"listenAddr"`
+	RuntimeDir                       string        `json:"runtimeDir"`
+	TLS                              TLSConfig     `json:"tls"`
+	SessionTTLMinutes                int           `json:"sessionTtlMinutes"`
+	PasswordInitialized              bool          `json:"passwordInitialized"`
+	TrustedProxies                   []string      `json:"trustedProxies,omitempty"`
+	AllowedOrigins                   []string      `json:"allowedOrigins,omitempty"`
+	AutoSendNotifications            bool          `json:"autoSendNotifications"`
+	AutoDeleteNotificationsAfterSend bool          `json:"autoDeleteNotificationsAfterSend"`
+	CustomISDRs                      []string      `json:"customIsdrAids,omitempty"`
+	UIPrefs                          UIPrefs       `json:"uiPrefs"`
+	AudioConfig                      AudioConfig   `json:"audioConfig"`
+	WeComPush                        WeComPushView `json:"wecomPush"`
 }
 
 // SettingsUpdate captures mutable fields accepted by PUT /api/v1/settings.
 type SettingsUpdate struct {
-	ListenAddr                       *string      `json:"listenAddr,omitempty"`
-	TLS                              *TLSConfig   `json:"tls,omitempty"`
-	SessionTTLMinutes                *int         `json:"sessionTtlMinutes,omitempty"`
-	TrustedProxies                   *[]string    `json:"trustedProxies,omitempty"`
-	AllowedOrigins                   *[]string    `json:"allowedOrigins,omitempty"`
-	AutoSendNotifications            *bool        `json:"autoSendNotifications,omitempty"`
-	AutoDeleteNotificationsAfterSend *bool        `json:"autoDeleteNotificationsAfterSend,omitempty"`
-	CustomISDRs                      *[]string    `json:"customIsdrAids,omitempty"`
-	UIPrefs                          *UIPrefs     `json:"uiPrefs,omitempty"`
-	AudioConfig                      *AudioConfig `json:"audioConfig,omitempty"`
+	ListenAddr                       *string          `json:"listenAddr,omitempty"`
+	TLS                              *TLSConfig       `json:"tls,omitempty"`
+	SessionTTLMinutes                *int             `json:"sessionTtlMinutes,omitempty"`
+	TrustedProxies                   *[]string        `json:"trustedProxies,omitempty"`
+	AllowedOrigins                   *[]string        `json:"allowedOrigins,omitempty"`
+	AutoSendNotifications            *bool            `json:"autoSendNotifications,omitempty"`
+	AutoDeleteNotificationsAfterSend *bool            `json:"autoDeleteNotificationsAfterSend,omitempty"`
+	CustomISDRs                      *[]string        `json:"customIsdrAids,omitempty"`
+	UIPrefs                          *UIPrefs         `json:"uiPrefs,omitempty"`
+	AudioConfig                      *AudioConfig     `json:"audioConfig,omitempty"`
+	WeComPush                        *WeComPushUpdate `json:"wecomPush,omitempty"`
 }
 
 // DefaultConfig returns a secure loopback-only baseline configuration.
@@ -129,6 +132,7 @@ func DefaultConfig() Config {
 			BitDepth:        16,
 			FrameDurationMs: 20,
 		},
+		WeComPush: DefaultWeComPushConfig(),
 	}
 }
 
@@ -171,6 +175,7 @@ func (c *Config) ApplyDefaults() {
 	if c.AudioConfig.FrameDurationMs <= 0 {
 		c.AudioConfig.FrameDurationMs = def.AudioConfig.FrameDurationMs
 	}
+	c.WeComPush.ApplyDefaults()
 }
 
 // EnsureSessionSecret generates a cryptographically random SessionSecret if empty.
@@ -261,6 +266,10 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if err := c.WeComPush.Validate(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -279,6 +288,7 @@ func (c *Config) RedactedView() SettingsView {
 		CustomISDRs:                      append([]string(nil), c.CustomISDRs...),
 		UIPrefs:                          c.UIPrefs,
 		AudioConfig:                      c.AudioConfig,
+		WeComPush:                        c.WeComPush.RedactedView(),
 	}
 }
 
@@ -289,6 +299,7 @@ func (c *Config) ApplySettingsUpdate(upd SettingsUpdate) error {
 	clone.AllowedOrigins = append([]string(nil), c.AllowedOrigins...)
 	clone.CustomISDRs = append([]string(nil), c.CustomISDRs...)
 	clone.TLS.SANHosts = append([]string(nil), c.TLS.SANHosts...)
+	clone.WeComPush = c.WeComPush.Clone()
 
 	if upd.ListenAddr != nil {
 		clone.ListenAddr = strings.TrimSpace(*upd.ListenAddr)
@@ -326,6 +337,9 @@ func (c *Config) ApplySettingsUpdate(upd SettingsUpdate) error {
 	}
 	if upd.AudioConfig != nil {
 		clone.AudioConfig = *upd.AudioConfig
+	}
+	if upd.WeComPush != nil {
+		clone.WeComPush.ApplyUpdate(upd.WeComPush)
 	}
 	clone.ApplyDefaults()
 	if err := clone.Validate(); err != nil {

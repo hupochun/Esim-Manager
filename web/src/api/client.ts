@@ -35,6 +35,10 @@ import type {
   SMSMessage,
   SMSSegmentInfo,
   SystemStatus,
+  WeComPushStatus,
+  WeComPushTestRequest,
+  WeComPushTestResponse,
+  WeComPushView,
 } from '../types/domain';
 
 export class ApiError extends Error {
@@ -664,6 +668,29 @@ export const api = {
         : `${String(raw.bindAddress ?? '127.0.0.1')}:${Number(raw.port ?? 8765)}`;
     const tlsRaw = (raw.tls ?? {}) as Record<string, unknown>;
     const uiRaw = (raw.uiPrefs ?? {}) as Record<string, unknown>;
+    const wecomRaw = (raw.wecomPush ?? {}) as Record<string, unknown>;
+    const wecomPush: WeComPushView = {
+      enabled: Boolean(wecomRaw.enabled ?? false),
+      webhookConfigured: Boolean(wecomRaw.webhookConfigured ?? false),
+      webhookUrlMasked: wecomRaw.webhookUrlMasked ? String(wecomRaw.webhookUrlMasked) : undefined,
+      msgType: wecomRaw.msgType === 'text' ? 'text' : 'markdown',
+      includeSimInfo:
+        wecomRaw.includeSimInfo !== undefined ? Boolean(wecomRaw.includeSimInfo) : true,
+      deviceName: wecomRaw.deviceName ? String(wecomRaw.deviceName) : undefined,
+      mentionedList: Array.isArray(wecomRaw.mentionedList)
+        ? wecomRaw.mentionedList.map(String)
+        : undefined,
+      mentionedMobileList: Array.isArray(wecomRaw.mentionedMobileList)
+        ? wecomRaw.mentionedMobileList.map(String)
+        : undefined,
+      filterKeywords: Array.isArray(wecomRaw.filterKeywords)
+        ? wecomRaw.filterKeywords.map(String)
+        : undefined,
+      retryCount:
+        typeof wecomRaw.retryCount === 'number' && Number.isFinite(wecomRaw.retryCount)
+          ? wecomRaw.retryCount
+          : 3,
+    };
     return {
       listenAddr,
       runtimeDir: String(raw.runtimeDir ?? '/data/adb/esim_manager'),
@@ -688,11 +715,17 @@ export const api = {
         language: String(uiRaw.language ?? 'zh-CN'),
       },
       audioConfig: raw.audioConfig as SettingsView['audioConfig'],
+      wecomPush,
     };
   },
 
   updateSettings: (upd: SettingsUpdate) =>
     request<SettingsView>('PUT', '/api/v1/settings', { body: upd }),
+
+  getWeComPushStatus: () => request<WeComPushStatus>('GET', '/api/v1/sms/push/wecom/status'),
+
+  testWeComPush: (req?: WeComPushTestRequest) =>
+    request<WeComPushTestResponse>('POST', '/api/v1/sms/push/wecom/test', { body: req ?? {} }),
 
   // eSIM / OpenEUICC
   async listChannels(): Promise<EuiccChannel[]> {

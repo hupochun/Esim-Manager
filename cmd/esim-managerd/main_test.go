@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -301,6 +303,44 @@ func TestMockSuiteUnifiedInterfacesAndLiveDaemonLifecycle(t *testing.T) {
 	if sysResp.StatusCode != http.StatusOK || !sysStatus.MockMode || sysStatus.Version != Version {
 		t.Fatalf("system/status = (%d, %+v)", sysResp.StatusCode, sysStatus)
 	}
+
+	// Verify WeCom push forwarder is wired end-to-end (/sms/push/wecom/status + /test)
+	var wecomHits atomic.Int32
+	mockWeCom := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wecomHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+	}))
+	defer mockWeCom.Close()
+
+	wcStatusReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sms/push/wecom/status", nil)
+	wcStatusReq.Header.Set("Authorization", "Bearer "+authRes.Token)
+	wcStatusResp, err := client.Do(wcStatusReq)
+	if err != nil {
+		t.Fatalf("wecom status request failed: %v", err)
+	}
+	var wcStatusBody map[string]any
+	_ = json.NewDecoder(wcStatusResp.Body).Decode(&wcStatusBody)
+	_ = wcStatusResp.Body.Close()
+	if wcStatusResp.StatusCode != http.StatusOK || wcStatusBody["enabled"] != false {
+		t.Fatalf("wecom status = (%d, %v), want 200 enabled=false", wcStatusResp.StatusCode, wcStatusBody)
+	}
+
+	wcTestReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/sms/push/wecom/test",
+		strings.NewReader(fmt.Sprintf(`{"webhookUrl":%q,"msgType":"markdown","deviceName":"UnitTest"}`, mockWeCom.URL+"/send?key=test1234")))
+	wcTestReq.Header.Set("Authorization", "Bearer "+authRes.Token)
+	wcTestReq.Header.Set("Content-Type", "application/json")
+	wcTestResp, err := client.Do(wcTestReq)
+	if err != nil {
+		t.Fatalf("wecom test request failed: %v", err)
+	}
+	var wcTestBody map[string]any
+	_ = json.NewDecoder(wcTestResp.Body).Decode(&wcTestBody)
+	_ = wcTestResp.Body.Close()
+	if wcTestResp.StatusCode != http.StatusOK || wcTestBody["ok"] != true || wecomHits.Load() != 1 {
+		t.Fatalf("wecom test = (%d, %v, hits=%d)", wcTestResp.StatusCode, wcTestBody, wecomHits.Load())
+	}
+	client.CloseIdleConnections()
 
 	// Graceful shutdown
 	cancel()

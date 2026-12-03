@@ -393,6 +393,14 @@ func buildServer(ctx context.Context, cfg *config.Config, cfgPath string, mockMo
 		activeDrivers = prodEuicc.APDUManager().ActiveDriverNames()
 	}
 
+	wecomCtx, wecomCancel := context.WithCancel(ctx)
+	wecomForwarder := sms.NewWeComForwarder(cfg.WeComPush, eventBus, smsSvc, nil)
+	wecomForwarder.Start(wecomCtx)
+	cleanups = append(cleanups, func() {
+		wecomCancel()
+		wecomForwarder.Stop()
+	})
+
 	srv, err := server.NewServer(server.Options{
 		Config:     cfg,
 		ConfigPath: cfgPath,
@@ -400,6 +408,7 @@ func buildServer(ctx context.Context, cfg *config.Config, cfgPath string, mockMo
 		SMS:        smsSvc,
 		Calls:      callSvc,
 		Events:     eventBus,
+		WeCom:      wecomForwarder,
 		Mock:       mockCtrl,
 		System: server.SystemMetadata{
 			Version:       Version,

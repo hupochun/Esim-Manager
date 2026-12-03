@@ -643,3 +643,179 @@ func TestRateLimiterCeilingRoundingAndStaleBucketEviction(t *testing.T) {
 		t.Fatalf("stale buckets not evicted: count=%d unblocked=%v locked=%v active=%v", count, hasUnblocked, hasLocked, hasActive)
 	}
 }
+
+func TestMaskWebhookURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{
+			"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=693a91f6-7xxx-4bc4-97a0-0ec2sifaabcd",
+			"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=****abcd",
+		},
+		{
+			"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=1234",
+			"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=****",
+		},
+		{
+			"https://user:pass@proxy.example.com/wecom/hook?token=secret9876&env=prod",
+			"https://proxy.example.com/wecom/hook?env=prod&token=****9876",
+		},
+		{
+			"https://hook.example.com/bot/mysecretvalue9999",
+			"https://hook.example.com/bot/****9999",
+		},
+		{
+			"not-a-valid-url-abcdef",
+			"****cdef",
+		},
+	}
+
+	for _, tc := range cases {
+		if got := MaskWebhookURL(tc.in); got != tc.want {
+			t.Errorf("MaskWebhookURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestWeComPushConfigDefaultsValidationRedactionAndYAML(t *testing.T) {
+	// 1. Defaults
+	cfg := DefaultConfig()
+	if cfg.WeComPush.Enabled {
+		t.Fatalf("expected wecomPush disabled by default")
+	}
+	if cfg.WeComPush.MsgType != WeComMsgTypeMarkdown || !cfg.WeComPush.IncludeSimInfo || cfg.WeComPush.RetryCount != 3 {
+		t.Fatalf("unexpected default wecomPush: %+v", cfg.WeComPush)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default config Validate failed: %v", err)
+	}
+
+	// 2. Validation rejections
+	boolPtr := func(b bool) *bool { return &b }
+	strPtr := func(s string) *string { return &s }
+	intPtr := func(i int) *int { return &i }
+
+	badUpdates := []struct {
+		name string
+		upd  *WeComPushUpdate
+	}{
+		{"enabled_without_url", &WeComPushUpdate{Enabled: boolPtr(true)}},
+		{"bad_scheme", &WeComPushUpdate{Enabled: boolPtr(true), WebhookURL: strPtr("ftp://qyapi.weixin.qq.com/send?key=abc")}},
+		{"missing_host", &WeComPushUpdate{Enabled: boolPtr(true), WebhookURL: strPtr("https:///cgi-bin/webhook/send?key=abc")}},
+		{"whitespace_url", &WeComPushUpdate{Enabled: boolPtr(true), WebhookURL: strPtr("https://qyapi.weixin.qq.com/send?key=a b")}},
+		{"invalid_msg_type", &WeComPushUpdate{MsgType: strPtr("html")}},
+		{"retry_negative", &WeComPushUpdate{RetryCount: intPtr(-1)}},
+		{"retry_too_high", &WeComPushUpdate{RetryCount: intPtr(6)}},
+		{"disabled_invalid_url", &WeComPushUpdate{Enabled: boolPtr(false), WebhookURL: strPtr("javascript:alert(1)")}},
+	}
+	for _, tc := range badUpdates {
+		c := DefaultConfig()
+		if err := c.ApplySettingsUpdate(SettingsUpdate{WeComPush: tc.upd}); err == nil {
+			t.Fatalf("%s: expected validation error, got nil", tc.name)
+		}
+	}
+
+	// 3. ApplySettingsUpdate preserves existing webhook when omitted/empty, masks in RedactedView, and clears via ClearWebhook
+	secretWebhook := "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=supersecret-token-7788"
+	mentions := []string{" @all ", ""}
+	mobiles := []string{"+15550001"}
+	keywords := []string{" 验证码 ", "OTP"}
+
+	if err := cfg.ApplySettingsUpdate(SettingsUpdate{
+		WeComPush: &WeComPushUpdate{
+			Enabled:             boolPtr(true),
+			WebhookURL:          strPtr(secretWebhook),
+			MsgType:             strPtr("TEXT"),
+			IncludeSimInfo:      boolPtr(false),
+			DeviceName:          strPtr("  Meizu-Lab  "),
+			MentionedList:       &mentions,
+			MentionedMobileList: &mobiles,
+			FilterKeywords:      &keywords,
+			RetryCount:          intPtr(0),
+		},
+	}); err != nil {
+		t.Fatalf("valid WeCom ApplySettingsUpdate failed: %v", err)
+	}
+
+	if cfg.WeComPush.MsgType != WeComMsgTypeText || cfg.WeComPush.IncludeSimInfo || cfg.WeComPush.RetryCount != 0 {
+		t.Fatalf("unexpected updated wecomPush: %+v", cfg.WeComPush)
+	}
+	if cfg.WeComPush.DeviceName != "Meizu-Lab" || len(cfg.WeComPush.MentionedList) != 1 || cfg.WeComPush.MentionedList[0] != "@all" {
+		t.Fatalf("unexpected trimmed fields: %+v", cfg.WeComPush)
+	}
+
+	// RedactedView must NEVER leak raw webhook URL
+	view := cfg.RedactedView()
+	viewJSON, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal SettingsView: %v", err)
+	}
+	if strings.Contains(string(viewJSON), "supersecret-token-7788") {
+		t.Fatalf("SettingsView leaked raw webhookUrl: %s", string(viewJSON))
+	}
+	if !view.WeComPush.WebhookConfigured || view.WeComPush.WebhookURLMasked != "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=****7788" {
+		t.Fatalf("unexpected redacted WeComPushView: %+v", view.WeComPush)
+	}
+
+	// Partial update with empty WebhookURL must preserve existing secretWebhook
+	if err := cfg.ApplySettingsUpdate(SettingsUpdate{
+		WeComPush: &WeComPushUpdate{
+			WebhookURL: strPtr(""),
+			RetryCount: intPtr(5),
+		},
+	}); err != nil {
+		t.Fatalf("preserve webhook update failed: %v", err)
+	}
+	if cfg.WeComPush.WebhookURL != secretWebhook || cfg.WeComPush.RetryCount != 5 {
+		t.Fatalf("existing webhook was not preserved: %+v", cfg.WeComPush)
+	}
+
+	// ClearWebhook while Enabled=true must fail validation without mutating original cfg
+	if err := cfg.ApplySettingsUpdate(SettingsUpdate{
+		WeComPush: &WeComPushUpdate{ClearWebhook: boolPtr(true)},
+	}); err == nil {
+		t.Fatalf("expected ClearWebhook while enabled=true to fail validation")
+	}
+	if cfg.WeComPush.WebhookURL != secretWebhook {
+		t.Fatalf("failed update mutated cfg.WeComPush.WebhookURL")
+	}
+
+	// 4. JSON & YAML SaveConfig/LoadConfig round-trip persistence
+	dir := t.TempDir()
+	for _, name := range []string{"config.json", "config.yaml"} {
+		path := filepath.Join(dir, name)
+		if err := SaveConfig(path, &cfg); err != nil {
+			t.Fatalf("SaveConfig(%s): %v", name, err)
+		}
+		loaded, err := LoadConfig(path)
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", name, err)
+		}
+		if loaded.WeComPush.Enabled != cfg.WeComPush.Enabled ||
+			loaded.WeComPush.WebhookURL != secretWebhook ||
+			loaded.WeComPush.MsgType != WeComMsgTypeText ||
+			loaded.WeComPush.IncludeSimInfo != false ||
+			loaded.WeComPush.DeviceName != "Meizu-Lab" ||
+			loaded.WeComPush.RetryCount != 5 ||
+			len(loaded.WeComPush.FilterKeywords) != 2 ||
+			loaded.WeComPush.FilterKeywords[0] != "验证码" {
+			t.Fatalf("%s round-trip mismatch: got %+v, want %+v", name, loaded.WeComPush, cfg.WeComPush)
+		}
+	}
+
+	// ClearWebhook + Enabled=false succeeds cleanly
+	if err := cfg.ApplySettingsUpdate(SettingsUpdate{
+		WeComPush: &WeComPushUpdate{
+			Enabled:      boolPtr(false),
+			ClearWebhook: boolPtr(true),
+		},
+	}); err != nil {
+		t.Fatalf("disable + ClearWebhook failed: %v", err)
+	}
+	if cfg.WeComPush.WebhookURL != "" || cfg.RedactedView().WeComPush.WebhookConfigured {
+		t.Fatalf("expected cleared webhook, got %+v", cfg.WeComPush)
+	}
+}

@@ -451,6 +451,59 @@ export interface AudioConfig {
   frameDurationMs: number;
 }
 
+export type WeComMsgType = 'markdown' | 'text';
+
+export interface WeComPushView {
+  enabled: boolean;
+  webhookConfigured: boolean;
+  webhookUrlMasked?: string;
+  msgType: WeComMsgType | string;
+  includeSimInfo: boolean;
+  deviceName?: string;
+  mentionedList?: string[];
+  mentionedMobileList?: string[];
+  filterKeywords?: string[];
+  retryCount: number;
+}
+
+export interface WeComPushUpdate {
+  enabled?: boolean;
+  webhookUrl?: string;
+  clearWebhook?: boolean;
+  msgType?: WeComMsgType;
+  includeSimInfo?: boolean;
+  deviceName?: string;
+  mentionedList?: string[];
+  mentionedMobileList?: string[];
+  filterKeywords?: string[];
+  retryCount?: number;
+}
+
+export interface WeComPushStatus {
+  enabled: boolean;
+  webhookConfigured: boolean;
+  sentCount: number;
+  failedCount: number;
+  lastSuccessAt?: string;
+  lastError?: string;
+  lastErrorAt?: string;
+}
+
+export interface WeComPushTestRequest {
+  webhookUrl?: string;
+  msgType?: WeComMsgType;
+  deviceName?: string;
+  mentionedList?: string[];
+  mentionedMobileList?: string[];
+}
+
+export interface WeComPushTestResponse {
+  ok: boolean;
+  errcode: number;
+  errmsg: string;
+  latencyMs: number;
+}
+
 export interface SettingsView {
   listenAddr: string;
   runtimeDir: string;
@@ -464,6 +517,7 @@ export interface SettingsView {
   customIsdrAids?: string[];
   uiPrefs: UIPrefs;
   audioConfig?: AudioConfig;
+  wecomPush?: WeComPushView;
 }
 
 export interface SettingsUpdate {
@@ -477,6 +531,7 @@ export interface SettingsUpdate {
   customIsdrAids?: string[];
   uiPrefs?: UIPrefs;
   audioConfig?: AudioConfig;
+  wecomPush?: WeComPushUpdate;
 }
 
 // Realtime Events

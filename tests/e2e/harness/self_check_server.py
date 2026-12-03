@@ -28,7 +28,9 @@ import sys
 import threading
 import time
 from typing import Any
+import urllib.error
 import urllib.parse
+import urllib.request
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -42,6 +44,306 @@ _GSM7_EXT = frozenset("^{}\\[~]|€")
 
 def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _default_wecom_config() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "webhookUrl": "",
+        "msgType": "markdown",
+        "includeSimInfo": True,
+        "deviceName": "",
+        "mentionedList": [],
+        "mentionedMobileList": [],
+        "filterKeywords": [],
+        "retryCount": 3,
+    }
+
+
+def _clean_str_list(items: Any) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            s = item.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def _mask_secret_tail(secret: str) -> str:
+    s = secret.strip()
+    if len(s) <= 4:
+        return "****"
+    return "****" + s[-4:]
+
+
+def _mask_wecom_webhook_url(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    parsed = urllib.parse.urlsplit(s)
+    if not parsed.scheme or not parsed.netloc:
+        return _mask_secret_tail(s)
+    # Strip userinfo and fragment
+    host_port = parsed.hostname or ""
+    if ":" in host_port:
+        host_port = f"[{host_port}]"
+    if parsed.port is not None:
+        host_port = f"{host_port}:{parsed.port}"
+    scheme = parsed.scheme.lower()
+    if parsed.query:
+        q = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        masked_any = False
+        parts: list[str] = []
+        for k in sorted(q.keys()):
+            lk = k.lower()
+            is_secret = lk in ("key", "token", "secret", "access_token")
+            for v in q[k]:
+                if is_secret:
+                    masked_any = True
+                    parts.append(f"{urllib.parse.quote_plus(k)}={_mask_secret_tail(v)}")
+                else:
+                    parts.append(f"{urllib.parse.quote_plus(k)}={urllib.parse.quote_plus(v)}")
+        if masked_any:
+            return f"{scheme}://{host_port}{parsed.path}?{'&'.join(parts)}"
+    path = parsed.path
+    if path and path != "/":
+        trimmed = path.rstrip("/")
+        idx = trimmed.rfind("/")
+        if idx >= 0 and idx + 1 < len(trimmed):
+            path = trimmed[: idx + 1] + _mask_secret_tail(trimmed[idx + 1 :])
+    if parsed.query:
+        return f"{scheme}://{host_port}{path}?{parsed.query}"
+    return f"{scheme}://{host_port}{path}"
+
+
+def _validate_wecom_webhook_url(raw: str) -> str | None:
+    s = raw.strip()
+    if not s:
+        return "webhookUrl cannot be empty"
+    if any(ch in s for ch in (" ", "\t", "\r", "\n")):
+        return "webhookUrl must not contain whitespace"
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError as exc:
+        return f"invalid webhookUrl: {exc}"
+    if parsed.scheme.lower() not in ("http", "https"):
+        return f"invalid webhookUrl scheme {parsed.scheme!r} (must be http or https)"
+    if not parsed.netloc or not parsed.hostname:
+        return "webhookUrl must include a non-empty host"
+    return None
+
+
+def _normalize_wecom_config(raw: Any) -> dict[str, Any]:
+    cfg = _default_wecom_config()
+    if isinstance(raw, dict):
+        if isinstance(raw.get("enabled"), bool):
+            cfg["enabled"] = raw["enabled"]
+        if isinstance(raw.get("webhookUrl"), str):
+            cfg["webhookUrl"] = raw["webhookUrl"].strip()
+        if isinstance(raw.get("msgType"), str) and raw["msgType"].strip():
+            cfg["msgType"] = raw["msgType"].strip().lower()
+        if isinstance(raw.get("includeSimInfo"), bool):
+            cfg["includeSimInfo"] = raw["includeSimInfo"]
+        if isinstance(raw.get("deviceName"), str):
+            cfg["deviceName"] = raw["deviceName"].strip()
+        if isinstance(raw.get("mentionedList"), list):
+            cfg["mentionedList"] = _clean_str_list(raw["mentionedList"])
+        if isinstance(raw.get("mentionedMobileList"), list):
+            cfg["mentionedMobileList"] = _clean_str_list(raw["mentionedMobileList"])
+        if isinstance(raw.get("filterKeywords"), list):
+            cfg["filterKeywords"] = _clean_str_list(raw["filterKeywords"])
+        rc = raw.get("retryCount")
+        if isinstance(rc, int) and not isinstance(rc, bool):
+            cfg["retryCount"] = rc
+    return cfg
+
+
+def _apply_wecom_update(current: dict[str, Any], upd: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    cand = dict(current)
+    cand["mentionedList"] = list(current.get("mentionedList") or [])
+    cand["mentionedMobileList"] = list(current.get("mentionedMobileList") or [])
+    cand["filterKeywords"] = list(current.get("filterKeywords") or [])
+
+    if "enabled" in upd and upd["enabled"] is not None:
+        if not isinstance(upd["enabled"], bool):
+            return cand, "wecomPush.enabled must be a boolean"
+        cand["enabled"] = upd["enabled"]
+
+    clear_webhook = upd.get("clearWebhook")
+    if clear_webhook is not None and not isinstance(clear_webhook, bool):
+        return cand, "wecomPush.clearWebhook must be a boolean"
+    if clear_webhook:
+        cand["webhookUrl"] = ""
+    elif "webhookUrl" in upd and upd["webhookUrl"] is not None:
+        if not isinstance(upd["webhookUrl"], str):
+            return cand, "wecomPush.webhookUrl must be a string"
+        trimmed = upd["webhookUrl"].strip()
+        if trimmed:
+            cand["webhookUrl"] = trimmed
+
+    if "msgType" in upd and upd["msgType"] is not None:
+        if not isinstance(upd["msgType"], str):
+            return cand, "wecomPush.msgType must be a string"
+        cand["msgType"] = upd["msgType"].strip().lower()
+
+    if "includeSimInfo" in upd and upd["includeSimInfo"] is not None:
+        if not isinstance(upd["includeSimInfo"], bool):
+            return cand, "wecomPush.includeSimInfo must be a boolean"
+        cand["includeSimInfo"] = upd["includeSimInfo"]
+
+    if "deviceName" in upd and upd["deviceName"] is not None:
+        if not isinstance(upd["deviceName"], str):
+            return cand, "wecomPush.deviceName must be a string"
+        cand["deviceName"] = upd["deviceName"].strip()
+
+    for list_key in ("mentionedList", "mentionedMobileList", "filterKeywords"):
+        if list_key in upd and upd[list_key] is not None:
+            if not isinstance(upd[list_key], list) or not all(isinstance(x, str) for x in upd[list_key]):
+                return cand, f"wecomPush.{list_key} must be an array of strings"
+            cand[list_key] = _clean_str_list(upd[list_key])
+
+    if "retryCount" in upd and upd["retryCount"] is not None:
+        rc = upd["retryCount"]
+        if isinstance(rc, bool) or not isinstance(rc, int):
+            return cand, "wecomPush.retryCount must be an integer"
+        cand["retryCount"] = rc
+
+    if not cand["msgType"]:
+        cand["msgType"] = "markdown"
+    if cand["msgType"] not in ("markdown", "text"):
+        return cand, f"invalid wecomPush.msgType {cand['msgType']!r} (must be 'markdown' or 'text')"
+    if cand["retryCount"] < 0 or cand["retryCount"] > 5:
+        return cand, f"invalid wecomPush.retryCount {cand['retryCount']} (must be between 0 and 5)"
+
+    url_s = cand["webhookUrl"].strip()
+    if cand["enabled"]:
+        if not url_s:
+            return cand, "wecomPush.webhookUrl is required when wecomPush.enabled=true"
+        err = _validate_wecom_webhook_url(url_s)
+        if err:
+            return cand, err
+    elif url_s:
+        err = _validate_wecom_webhook_url(url_s)
+        if err:
+            return cand, err
+
+    return cand, None
+
+
+def _wecom_redacted_view(cfg: dict[str, Any]) -> dict[str, Any]:
+    url_s = str(cfg.get("webhookUrl") or "").strip()
+    view: dict[str, Any] = {
+        "enabled": bool(cfg.get("enabled", False)),
+        "webhookConfigured": bool(url_s),
+        "msgType": str(cfg.get("msgType") or "markdown"),
+        "includeSimInfo": bool(cfg.get("includeSimInfo", True)),
+        "retryCount": int(cfg.get("retryCount", 3)),
+    }
+    if url_s:
+        view["webhookUrlMasked"] = _mask_wecom_webhook_url(url_s)
+    device_name = str(cfg.get("deviceName") or "").strip()
+    if device_name:
+        view["deviceName"] = device_name
+    for list_key in ("mentionedList", "mentionedMobileList", "filterKeywords"):
+        vals = cfg.get(list_key) or []
+        if vals:
+            view[list_key] = list(vals)
+    return view
+
+
+def _build_wecom_test_payload(cfg: dict[str, Any]) -> dict[str, Any]:
+    time_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    device = str(cfg.get("deviceName") or "").strip()
+    if cfg.get("msgType") == "text":
+        lines = ["✅ Esim-Manager 企业微信短信推送测试成功"]
+        if device:
+            lines.append(f"设备: {device}")
+        lines.append(f"时间: {time_str}")
+        text_obj: dict[str, Any] = {"content": "\n".join(lines)}
+        if cfg.get("mentionedList"):
+            text_obj["mentioned_list"] = list(cfg["mentionedList"])
+        if cfg.get("mentionedMobileList"):
+            text_obj["mentioned_mobile_list"] = list(cfg["mentionedMobileList"])
+        return {"msgtype": "text", "text": text_obj}
+
+    lines = ["### ✅ Esim-Manager 企业微信短信推送测试成功"]
+    if device:
+        lines.append(f"> **设备**: {device}")
+    lines.append(f"> **时间**: {time_str}")
+    return {"msgtype": "markdown", "markdown": {"content": "\n".join(lines)}}
+
+
+def _build_wecom_sms_payload(cfg: dict[str, Any], msg: dict[str, Any], sim_label: str) -> dict[str, Any]:
+    ts_ms = int(msg.get("date") or 0)
+    ts_sec = ts_ms / 1000.0 if ts_ms > 0 else time.time()
+    time_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_sec))
+    sender = str(msg.get("address") or "").strip() or "Unknown"
+    body = str(msg.get("body") or "")
+    device = str(cfg.get("deviceName") or "").strip()
+
+    if cfg.get("msgType") == "text":
+        title = f"📩 新短信通知 [{device}]" if device else "📩 新短信通知"
+        lines = [title, f"发件人: {sender}"]
+        if sim_label:
+            lines.append(f"接收卡: {sim_label}")
+        lines.append(f"时间: {time_str}")
+        lines.append("")
+        lines.append(body)
+        text_obj: dict[str, Any] = {"content": "\n".join(lines)}
+        if cfg.get("mentionedList"):
+            text_obj["mentioned_list"] = list(cfg["mentionedList"])
+        if cfg.get("mentionedMobileList"):
+            text_obj["mentioned_mobile_list"] = list(cfg["mentionedMobileList"])
+        return {"msgtype": "text", "text": text_obj}
+
+    title = f"### 📩 新短信通知 [{device}]" if device else "### 📩 新短信通知"
+    lines = [title, f"> **发件人**: `{sender.replace('`', chr(39))}`"]
+    if sim_label:
+        lines.append(f"> **接收卡**: {sim_label}")
+    lines.append(f"> **时间**: {time_str}")
+    lines.append("")
+    lines.append(body)
+    return {"msgtype": "markdown", "markdown": {"content": "\n".join(lines)}}
+
+
+def _post_wecom_webhook(
+    webhook_url: str, payload: dict[str, Any], timeout: float = 5.0
+) -> tuple[int, str, int, str | None]:
+    start = time.monotonic()
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        webhook_url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = resp.status
+            raw = resp.read(65536)
+    except urllib.error.HTTPError as exc:
+        latency_ms = int((time.monotonic() - start) * 1000)
+        return 0, "", latency_ms, f"wecom webhook returned HTTP {exc.code}"
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - start) * 1000)
+        return 0, "", latency_ms, f"failed to reach wecom webhook: {exc}"
+
+    latency_ms = int((time.monotonic() - start) * 1000)
+    if status != 200:
+        return 0, "", latency_ms, f"wecom webhook returned HTTP {status}"
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return 0, "", latency_ms, "wecom webhook returned invalid JSON response"
+    errcode = int(parsed.get("errcode", 0))
+    errmsg = str(parsed.get("errmsg", ""))
+    if errcode != 0:
+        return errcode, errmsg, latency_ms, f"wecom webhook rejected message (errcode={errcode}): {errmsg}"
+    return 0, errmsg or "ok", latency_ms, None
 
 
 def _compute_sms_segments(body: str) -> dict[str, Any]:
@@ -588,6 +890,85 @@ class ServerState:
         ]
         self.next_call_seq = 1
         self.next_history_id = 4
+
+        # WeCom Group Robot Webhook SMS Push state
+        self.wecom_cfg: dict[str, Any] = _normalize_wecom_config(config.get("wecomPush"))
+        self.config["wecomPush"] = dict(self.wecom_cfg)
+        self.wecom_sent_count = 0
+        self.wecom_failed_count = 0
+        self.wecom_last_success_at: str | None = None
+        self.wecom_last_error: str = ""
+        self.wecom_last_error_at: str | None = None
+
+    def settings_view(self) -> dict[str, Any]:
+        view = dict(self.config["settings"])
+        view["wecomPush"] = _wecom_redacted_view(self.wecom_cfg)
+        return view
+
+    def wecom_status_snapshot(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "enabled": bool(self.wecom_cfg.get("enabled", False)),
+            "webhookConfigured": bool(str(self.wecom_cfg.get("webhookUrl") or "").strip()),
+            "sentCount": self.wecom_sent_count,
+            "failedCount": self.wecom_failed_count,
+        }
+        if self.wecom_last_success_at:
+            out["lastSuccessAt"] = self.wecom_last_success_at
+        if self.wecom_last_error:
+            out["lastError"] = self.wecom_last_error
+        if self.wecom_last_error_at:
+            out["lastErrorAt"] = self.wecom_last_error_at
+        return out
+
+    def _resolve_sim_label_locked(self, sub_id: int) -> str:
+        fallback = f"SIM #{sub_id}"
+        for sim in self.sms_sims:
+            if int(sim.get("subId", -1)) != sub_id:
+                continue
+            name = str(sim.get("displayName") or sim.get("carrierName") or "").strip()
+            slot = int(sim.get("slotIndex", -1))
+            if slot >= 0 and name:
+                return f"SIM {slot + 1} · {name} (#{sub_id})"
+            if slot >= 0:
+                return f"SIM {slot + 1} (#{sub_id})"
+            if name:
+                return f"{name} (#{sub_id})"
+            return fallback
+        return fallback
+
+    def dispatch_wecom_sms_async(self, msg: dict[str, Any]) -> None:
+        with self.lock:
+            cfg = dict(self.wecom_cfg)
+            if not cfg.get("enabled") or not str(cfg.get("webhookUrl") or "").strip():
+                return
+            keywords = [k.lower() for k in (cfg.get("filterKeywords") or []) if k.strip()]
+            if keywords:
+                body_l = str(msg.get("body") or "").lower()
+                addr_l = str(msg.get("address") or "").lower()
+                if not any(kw in body_l or kw in addr_l for kw in keywords):
+                    return
+            sim_label = ""
+            sub_id = int(msg.get("subId") or 0)
+            if cfg.get("includeSimInfo") and sub_id > 0:
+                sim_label = self._resolve_sim_label_locked(sub_id)
+
+        payload = _build_wecom_sms_payload(cfg, msg, sim_label)
+        webhook_url = str(cfg["webhookUrl"])
+
+        def _worker() -> None:
+            _, _, _, err = _post_wecom_webhook(webhook_url, payload, timeout=5.0)
+            now_iso = _iso_now()
+            with self.lock:
+                if err is None:
+                    self.wecom_sent_count += 1
+                    self.wecom_last_success_at = now_iso
+                    self.wecom_last_error = ""
+                else:
+                    self.wecom_failed_count += 1
+                    self.wecom_last_error = err.replace(webhook_url, _mask_wecom_webhook_url(webhook_url))
+                    self.wecom_last_error_at = now_iso
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def is_session_active(self, session_id: str) -> bool:
         handles: list[_SessionStreamHandle] = []
@@ -1205,17 +1586,26 @@ class SelfCheckHandler(http.server.BaseHTTPRequestHandler):
 
         if method == "GET" and path == "/api/v1/settings":
             with state.lock:
-                self._send_json(200, state.config["settings"])
+                self._send_json(200, state.settings_view())
             return
 
         if method == "PUT" and path == "/api/v1/settings":
             body = self._read_json_object()
             with state.lock:
                 merged = dict(state.config["settings"])
+                cand_wecom = dict(state.wecom_cfg)
                 for k, v in body.items():
                     if v is None:
                         continue
-                    if k == "tls":
+                    if k == "wecomPush":
+                        if not isinstance(v, dict):
+                            self._send_error(400, "INVALID_ARGUMENT", "invalid wecomPush object")
+                            return
+                        cand_wecom, wecom_err = _apply_wecom_update(cand_wecom, v)
+                        if wecom_err is not None:
+                            self._send_error(400, "INVALID_ARGUMENT", wecom_err)
+                            return
+                    elif k == "tls":
                         if not isinstance(v, dict):
                             self._send_error(400, "INVALID_ARGUMENT", "invalid tls object")
                             return
@@ -1287,8 +1677,10 @@ class SelfCheckHandler(http.server.BaseHTTPRequestHandler):
                         return
                     merged["customIsdrAids"] = [a.upper() for a in aids]
                 state.config["settings"] = merged
+                state.wecom_cfg = cand_wecom
+                state.config["wecomPush"] = dict(cand_wecom)
                 state.persist_config()
-                self._send_json(200, merged)
+                self._send_json(200, state.settings_view())
             return
 
         # ------------------------------------------------------------------
@@ -2010,6 +2402,69 @@ class SelfCheckHandler(http.server.BaseHTTPRequestHandler):
         # ------------------------------------------------------------------
         # SMS endpoints
         # ------------------------------------------------------------------
+        if method == "GET" and path == "/api/v1/sms/push/wecom/status":
+            with state.lock:
+                self._send_json(200, state.wecom_status_snapshot())
+            return
+
+        if method == "POST" and path == "/api/v1/sms/push/wecom/test":
+            body = self._read_json_object()
+            with state.lock:
+                effective = dict(state.wecom_cfg)
+                effective["mentionedList"] = list(state.wecom_cfg.get("mentionedList") or [])
+                effective["mentionedMobileList"] = list(state.wecom_cfg.get("mentionedMobileList") or [])
+            if "webhookUrl" in body and body["webhookUrl"] is not None:
+                if not isinstance(body["webhookUrl"], str):
+                    self._send_error(400, "INVALID_ARGUMENT", "webhookUrl must be a string")
+                    return
+                if body["webhookUrl"].strip():
+                    effective["webhookUrl"] = body["webhookUrl"].strip()
+            if "msgType" in body and body["msgType"] is not None:
+                if not isinstance(body["msgType"], str):
+                    self._send_error(400, "INVALID_ARGUMENT", "msgType must be a string")
+                    return
+                if body["msgType"].strip():
+                    effective["msgType"] = body["msgType"].strip().lower()
+            if "deviceName" in body and body["deviceName"] is not None:
+                if not isinstance(body["deviceName"], str):
+                    self._send_error(400, "INVALID_ARGUMENT", "deviceName must be a string")
+                    return
+                effective["deviceName"] = body["deviceName"].strip()
+            for list_key in ("mentionedList", "mentionedMobileList"):
+                if list_key in body and body[list_key] is not None:
+                    if not isinstance(body[list_key], list) or not all(isinstance(x, str) for x in body[list_key]):
+                        self._send_error(400, "INVALID_ARGUMENT", f"{list_key} must be an array of strings")
+                        return
+                    effective[list_key] = _clean_str_list(body[list_key])
+            if not effective.get("msgType"):
+                effective["msgType"] = "markdown"
+            if effective["msgType"] not in ("markdown", "text"):
+                self._send_error(400, "INVALID_ARGUMENT", f"invalid msgType {effective['msgType']!r}")
+                return
+            url_s = str(effective.get("webhookUrl") or "").strip()
+            if not url_s:
+                self._send_error(400, "INVALID_ARGUMENT", "wecomPush.webhookUrl is required to send a test message")
+                return
+            url_err = _validate_wecom_webhook_url(url_s)
+            if url_err:
+                self._send_error(400, "INVALID_ARGUMENT", url_err)
+                return
+            payload = _build_wecom_test_payload(effective)
+            errcode, errmsg, latency_ms, post_err = _post_wecom_webhook(url_s, payload, timeout=5.0)
+            if post_err is not None:
+                self._send_error(503, "SERVICE_UNAVAILABLE", post_err)
+                return
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "errcode": errcode,
+                    "errmsg": errmsg or "ok",
+                    "latencyMs": latency_ms,
+                },
+            )
+            return
+
         if method == "GET" and path == "/api/v1/sms/sims":
             with state.lock:
                 sims_copy = list(state.sms_sims)
@@ -2450,6 +2905,7 @@ class SelfCheckHandler(http.server.BaseHTTPRequestHandler):
                     }
                     state.sms_messages.append(msg)
                     state.bus.publish("sms.received", dict(msg))
+                state.dispatch_wecom_sms_async(dict(msg))
                 self._send_json(200, msg)
                 return
 
@@ -3210,6 +3666,7 @@ def _default_config() -> dict[str, Any]:
             },
         },
         "trustedProxies": [],
+        "wecomPush": _default_wecom_config(),
         "mock": {
             "halVoicePathIsolated": False,
         },

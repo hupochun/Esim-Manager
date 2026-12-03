@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import http.server
+import json
+import threading
+import time
+from typing import Any
+
 from tests.e2e.harness.base import E2ETestCase
 from tests.e2e.harness.ws_client import WebSocketClient
 
@@ -207,3 +213,203 @@ class TestSmsManagementAndRealtime(E2ETestCase):
 
         self.assertStatus(client.delete_thread(multi_tid), (200, 204))
         self.assertErrorResponse(client.get_thread_messages(multi_tid), 404)
+
+    def test_f20_wecom_webhook_push_redaction_test_and_incoming_sms(self) -> None:
+        daemon = self.start_daemon()
+        client = self.new_authed_client(daemon)
+
+        captured: list[dict[str, Any]] = []
+        cond = threading.Condition()
+
+        class _WeComCaptureHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    parsed = None
+                with cond:
+                    captured.append(
+                        {
+                            "path": self.path,
+                            "contentType": self.headers.get("Content-Type", ""),
+                            "payload": parsed,
+                        }
+                    )
+                    cond.notify_all()
+                resp_bytes = json.dumps({"errcode": 0, "errmsg": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+
+        hook_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _WeComCaptureHandler)
+        hook_port = hook_server.server_address[1]
+        hook_thread = threading.Thread(target=hook_server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        hook_thread.start()
+
+        def _cleanup_hook_server() -> None:
+            hook_server.shutdown()
+            hook_thread.join(timeout=2.0)
+            hook_server.server_close()
+
+        self.addCleanup(_cleanup_hook_server)
+
+        def _wait_for_captures(min_count: int, timeout: float = 5.0) -> list[dict[str, Any]]:
+            deadline = time.monotonic() + timeout
+            with cond:
+                while len(captured) < min_count:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    cond.wait(timeout=rem)
+                return list(captured)
+
+        # 1. Baseline settings & status before configuration
+        base_settings = client.get_settings()
+        self.assertStatus(base_settings, 200)
+        base_wecom = base_settings.json_data.get("wecomPush")
+        self.assertIsInstance(base_wecom, dict, msg=f"Missing wecomPush in settings: {base_settings.json_data!r}")
+        self.assertFalse(base_wecom["enabled"])
+        self.assertFalse(base_wecom["webhookConfigured"])
+
+        base_status = client.get_wecom_push_status()
+        self.assertStatus(base_status, 200)
+        self.assertFalse(base_status.json_data["enabled"])
+        self.assertFalse(base_status.json_data["webhookConfigured"])
+        self.assertEqual(int(base_status.json_data["sentCount"]), 0)
+
+        # Validation: enabling without webhookUrl must fail with 400
+        bad_enable = client.update_settings({"wecomPush": {"enabled": True}})
+        self.assertErrorResponse(bad_enable, 400)
+
+        # 2. Configure WeCom webhook push via PUT /api/v1/settings
+        secret_key = "e2e-test-secret-9999"
+        webhook_url = f"http://127.0.0.1:{hook_port}/cgi-bin/webhook/send?key={secret_key}"
+        put_resp = client.update_settings(
+            {
+                "wecomPush": {
+                    "enabled": True,
+                    "webhookUrl": webhook_url,
+                    "msgType": "markdown",
+                    "includeSimInfo": True,
+                    "deviceName": "E2E-Lab",
+                }
+            }
+        )
+        self.assertStatus(put_resp, 200)
+        self.assertNotIn(secret_key, put_resp.text)
+
+        # 3. Verify GET /api/v1/settings strictly redacts webhookUrl
+        got_settings = client.get_settings()
+        self.assertStatus(got_settings, 200)
+        self.assertNotIn(secret_key, got_settings.text)
+        wecom_view = got_settings.json_data["wecomPush"]
+        self.assertTrue(wecom_view["enabled"])
+        self.assertTrue(wecom_view["webhookConfigured"])
+        self.assertNotIn("webhookUrl", wecom_view)
+        masked_url = str(wecom_view.get("webhookUrlMasked") or "")
+        self.assertTrue(
+            masked_url.endswith("9999") and "****" in masked_url,
+            msg=f"Unexpected webhookUrlMasked: {masked_url!r}",
+        )
+        self.assertEqual(wecom_view["msgType"], "markdown")
+        self.assertTrue(wecom_view["includeSimInfo"])
+
+        # Blank webhookUrl without clearWebhook preserves stored secret
+        preserve_resp = client.update_settings(
+            {"wecomPush": {"webhookUrl": "", "deviceName": "E2E-Lab-2"}}
+        )
+        self.assertStatus(preserve_resp, 200)
+        preserved_view = preserve_resp.json_data["wecomPush"]
+        self.assertTrue(preserved_view["webhookConfigured"])
+        self.assertTrue(str(preserved_view.get("webhookUrlMasked") or "").endswith("9999"))
+        self.assertEqual(preserved_view.get("deviceName"), "E2E-Lab-2")
+
+        # 4. POST /api/v1/sms/push/wecom/test delivers test markdown payload via saved URL
+        test_resp = client.test_wecom_push({})
+        self.assertStatus(test_resp, 200)
+        self.assertTrue(test_resp.json_data.get("ok"))
+        self.assertEqual(int(test_resp.json_data.get("errcode", -1)), 0)
+        self.assertEqual(test_resp.json_data.get("errmsg"), "ok")
+        self.assertGreaterEqual(int(test_resp.json_data.get("latencyMs", -1)), 0)
+
+        hits_after_test = _wait_for_captures(1, timeout=5.0)
+        self.assertGreaterEqual(len(hits_after_test), 1)
+        test_hit = hits_after_test[0]
+        self.assertEqual(test_hit["path"], f"/cgi-bin/webhook/send?key={secret_key}")
+        test_payload = test_hit["payload"]
+        self.assertIsInstance(test_payload, dict)
+        self.assertEqual(test_payload.get("msgtype"), "markdown")
+        test_md = str((test_payload.get("markdown") or {}).get("content") or "")
+        self.assertIn("Esim-Manager", test_md)
+        self.assertIn("E2E-Lab-2", test_md)
+
+        # Also verify unsaved text-mode override on /test
+        text_test_resp = client.test_wecom_push(
+            {"msgType": "text", "mentionedList": ["@all"]}
+        )
+        self.assertStatus(text_test_resp, 200)
+        self.assertTrue(text_test_resp.json_data.get("ok"))
+        hits_after_text_test = _wait_for_captures(2, timeout=5.0)
+        self.assertGreaterEqual(len(hits_after_text_test), 2)
+        text_payload = hits_after_text_test[1]["payload"]
+        self.assertEqual(text_payload.get("msgtype"), "text")
+        self.assertEqual((text_payload.get("text") or {}).get("mentioned_list"), ["@all"])
+
+        # 5. Incoming SMS via POST /api/v1/mock/sms/receive triggers automatic WeCom markdown push
+        sims = self.unwrap_list(client.list_sms_sims(), "sims")
+        sub1 = int(sims[0]["subId"])
+        sender = "+15559990001"
+        sms_body = "WeCom E2E OTP code 738291"
+        rx_resp = client.mock_receive_sms(sender, sms_body, sub_id=sub1)
+        self.assertStatus(rx_resp, 200)
+
+        hits_after_rx = _wait_for_captures(3, timeout=5.0)
+        self.assertGreaterEqual(
+            len(hits_after_rx),
+            3,
+            msg=f"Expected automatic WeCom push for incoming SMS, captured={hits_after_rx!r}",
+        )
+        sms_payload = hits_after_rx[2]["payload"]
+        self.assertIsInstance(sms_payload, dict)
+        self.assertEqual(sms_payload.get("msgtype"), "markdown")
+        sms_md = str((sms_payload.get("markdown") or {}).get("content") or "")
+        self.assertIn(sender, sms_md)
+        self.assertIn(sms_body, sms_md)
+        self.assertTrue(
+            f"#{sub1}" in sms_md or "SIM " in sms_md,
+            msg=f"Expected SIM info in WeCom markdown payload: {sms_md!r}",
+        )
+
+        # 6. GET /api/v1/sms/push/wecom/status reports sentCount >= 1
+        status_data: dict[str, Any] = {}
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            st_resp = client.get_wecom_push_status()
+            self.assertStatus(st_resp, 200)
+            status_data = st_resp.json_data
+            if int(status_data.get("sentCount", 0)) >= 1:
+                break
+            time.sleep(0.05)
+
+        self.assertTrue(status_data.get("enabled"))
+        self.assertTrue(status_data.get("webhookConfigured"))
+        self.assertGreaterEqual(int(status_data.get("sentCount", 0)), 1, msg=f"Status: {status_data!r}")
+        self.assertEqual(int(status_data.get("failedCount", 0)), 0, msg=f"Status: {status_data!r}")
+        self.assertTrue(status_data.get("lastSuccessAt"), msg=f"Expected lastSuccessAt in {status_data!r}")
+
+        # 7. Clear webhook and disable cleanly
+        clear_resp = client.update_settings(
+            {"wecomPush": {"enabled": False, "clearWebhook": True}}
+        )
+        self.assertStatus(clear_resp, 200)
+        cleared_view = clear_resp.json_data["wecomPush"]
+        self.assertFalse(cleared_view["enabled"])
+        self.assertFalse(cleared_view["webhookConfigured"])
+        self.assertFalse(cleared_view.get("webhookUrlMasked"))

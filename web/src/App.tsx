@@ -458,7 +458,9 @@ export const App: React.FC = () => {
 
         <main className="app-content">
           {activeTab === 'euicc' && <EuiccView />}
-          {activeTab === 'sms' && <SmsView />}
+          {activeTab === 'sms' && (
+            <SmsView onOpenSystemSettings={() => setActiveTab('system')} />
+          )}
           {activeTab === 'calls' && (
             <CallsView
               activeCall={primaryCall}

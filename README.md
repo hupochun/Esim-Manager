@@ -133,6 +133,7 @@ Esim-Manager/
 | **双通道数据库读取** | 优先通过 Android `content://sms` 与 `content://mms-sms/conversations` 读写；开机早期或 Provider 不可用时自动回退至 `/data/user_de/0/com.android.providers.telephony/databases/mmssms.db` SQLite 查询 |
 | **编码计算与长短信发送** | 自动识别 **GSM-7**（含扩展表字符 `^{}\[~]\|€`，单条 160 / 分段 153 septets）与 **UCS-2**（中文/Emoji，单条 70 / 分段 67 UTF-16 码元），发送前实时显示字符数与分段数；通过 `cmd isms` / `service call isms`（及 AT `+CMGS` 兜底）发送并推送状态 |
 | **实时收信与状态管理** | 后台 Watcher 实时监听新入站短信并通过 WebSocket/SSE 推送 `sms.received` 全局弹窗提醒；支持单条或整段会话标为已读/未读及删除 |
+| **企业微信群机器人推送** | 支持将入站新短信实时推送至企业微信群机器人 Webhook（`markdown` / `text` 模式、支持 `@all`/指定成员提醒、关键字过滤、自动附带 SIM 卡与设备标识、失败重试与在线测试推送），修改后即时热生效 |
 
 ### 4. 通话控制与远程语音通道（Call & Voice Audio HAL）
 
@@ -303,6 +304,17 @@ su -c '/data/adb/modules/esim_manager/action.sh start'
     "channels": 1,
     "bitDepth": 16,
     "frameDurationMs": 20
+  },
+  "wecomPush": {
+    "enabled": false,
+    "webhookUrl": "",
+    "msgType": "markdown",
+    "includeSimInfo": true,
+    "deviceName": "",
+    "mentionedList": [],
+    "mentionedMobileList": [],
+    "filterKeywords": [],
+    "retryCount": 3
   }
 }
 ```
@@ -386,7 +398,7 @@ Flags:
 |---|---|---|
 | **系统与认证** | `GET /health`, `GET /system/status`, `POST /auth/{login,logout,change-password,local-exchange}`, `GET\|PUT /settings` | 健康检查、设备与驱动状态、密码/本机 Nonce 登录、系统参数在线热更新 |
 | **eSIM (OpenEUICC)** | `GET /euicc/{channels,compatibility}`, `GET /euicc/channels/:id/{info,profiles,notifications,apdu-log,diagnostics/export}`, `POST /euicc/channels/:id/download/initiate`, `POST /euicc/download/:sid/{confirm,cancel}`, `POST /euicc/channels/:id/profiles/:iccid/{enable,disable}`, `DELETE .../profiles/:iccid`, `PATCH .../nickname`, `POST .../smds/discover`, `POST .../memory-reset`, `GET\|PUT /euicc/isdr-aids` | 完整 SGP.22 多卡槽芯片、Profile 下载/启停/删除/改名、通知与诊断接口 |
-| **短信 (SMS)** | `GET /sms/{sims,conversations,messages}`, `GET /sms/threads/:id`, `POST /sms/{segments/preview,send}`, `PATCH /sms/{messages/:id,threads/:id}/read`, `DELETE /sms/{messages/:id,threads/:id}` | SIM 订阅查询、会话与信箱分页检索、GSM-7/UCS-2 分段预览、短信发送与状态管理 |
+| **短信 (SMS)** | `GET /sms/{sims,conversations,messages}`, `GET /sms/threads/:id`, `POST /sms/{segments/preview,send}`, `PATCH /sms/{messages/:id,threads/:id}/read`, `DELETE /sms/{messages/:id,threads/:id}`, `GET /sms/push/wecom/status`, `POST /sms/push/wecom/test` | SIM 订阅查询、会话与信箱分页检索、GSM-7/UCS-2 分段预览、短信发送与状态管理、企业微信机器人实时推送 |
 | **通话与语音** | `GET /calls/{active,history,audio/capabilities}`, `DELETE /calls/history/:id`, `POST /calls/dial`, `POST /calls/:id/{answer,hangup,dtmf,control}`, `GET /calls/:id/audio` (Binary WS) | 实时通话信令控制、通话记录管理与双向 16 kHz PCM 二进制音频流 |
 | **实时事件总线** | `GET /ws` (WebSocket JSON), `GET /events` (SSE) | 实时推送下载进度 (`euicc.*`)、新短信 (`sms.*`) 与来电/状态变更 (`call.*`) |
 

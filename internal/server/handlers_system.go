@@ -292,8 +292,9 @@ type flexibleSettingsUpdate struct {
 	AutoDeleteNotificationsAfterSend *bool                  `json:"autoDeleteNotificationsAfterSend,omitempty"`
 	AutoDeleteAfterSend              *bool                  `json:"autoDeleteAfterSend,omitempty"`
 	CustomISDRs                      *[]string              `json:"customIsdrAids,omitempty"`
-	UIPrefs                          *flexibleUIPrefsUpdate `json:"uiPrefs,omitempty"`
-	AudioConfig                      *config.AudioConfig    `json:"audioConfig,omitempty"`
+	UIPrefs                          *flexibleUIPrefsUpdate  `json:"uiPrefs,omitempty"`
+	AudioConfig                      *config.AudioConfig     `json:"audioConfig,omitempty"`
+	WeComPush                        *config.WeComPushUpdate `json:"wecomPush,omitempty"`
 }
 
 type autoNotificationPolicySetter interface {
@@ -318,6 +319,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		AutoSendNotifications:            rawUpd.AutoSendNotifications,
 		AutoDeleteNotificationsAfterSend: rawUpd.AutoDeleteNotificationsAfterSend,
 		AudioConfig:                      rawUpd.AudioConfig,
+		WeComPush:                        rawUpd.WeComPush,
 	}
 
 	if upd.AutoDeleteNotificationsAfterSend == nil && rawUpd.AutoDeleteAfterSend != nil {
@@ -436,6 +438,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if setter, ok := s.euicc.(autoNotificationPolicySetter); ok {
 			setter.SetAutoNotificationPolicy(candidate.AutoSendNotifications, candidate.AutoDeleteNotificationsAfterSend)
 		}
+	}
+	if upd.WeComPush != nil && s.wecom != nil {
+		s.wecom.UpdateConfig(candidate.WeComPush.Clone())
 	}
 
 	writeJSON(w, http.StatusOK, toSettingsResponse(view))

@@ -40,6 +40,7 @@ type Options struct {
 	Calls  domain.CallService
 	Events domain.EventBus
 	Mock   domain.MockControlService
+	WeCom  WeComPusher
 	System SystemMetadata
 
 	// Optional security component overrides (auto-constructed from Config if nil).
@@ -63,6 +64,7 @@ type Server struct {
 	calls  domain.CallService
 	events domain.EventBus
 	mock   domain.MockControlService
+	wecom  WeComPusher
 	sys    SystemMetadata
 
 	sessions    *config.SessionManager
@@ -159,6 +161,7 @@ func New(opts Options) (*Server, error) {
 		calls:          opts.Calls,
 		events:         evBus,
 		mock:           opts.Mock,
+		wecom:          opts.WeCom,
 		sys:            sys,
 		sessions:       sessions,
 		rateLimiter:    rl,
@@ -207,6 +210,7 @@ func (s *Server) ConfigSnapshot() config.Config {
 	clone.AllowedOrigins = append([]string(nil), s.cfg.AllowedOrigins...)
 	clone.CustomISDRs = append([]string(nil), s.cfg.CustomISDRs...)
 	clone.TLS.SANHosts = append([]string(nil), s.cfg.TLS.SANHosts...)
+	clone.WeComPush = s.cfg.WeComPush.Clone()
 	return clone
 }
 
@@ -426,6 +430,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/v1/sms/threads/{threadId}/read", s.requireAuth(false, s.handleSMSMarkThreadRead))
 	mux.HandleFunc("DELETE /api/v1/sms/messages/{id}", s.requireAuth(false, s.handleSMSDeleteMessage))
 	mux.HandleFunc("DELETE /api/v1/sms/threads/{threadId}", s.requireAuth(false, s.handleSMSDeleteThread))
+	mux.HandleFunc("GET /api/v1/sms/push/wecom/status", s.requireAuth(false, s.handleWeComPushStatus))
+	mux.HandleFunc("POST /api/v1/sms/push/wecom/test", s.requireAuth(false, s.handleWeComPushTest))
 
 	// Calls & Voice Audio (protected)
 	mux.HandleFunc("GET /api/v1/calls/active", s.requireAuth(false, s.handleCallsActive))

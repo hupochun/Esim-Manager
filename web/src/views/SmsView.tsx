@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BellRing,
   CheckCheck,
   Inbox,
   Loader2,
@@ -23,6 +24,7 @@ import type {
   SMSConversation,
   SMSMessage,
   SMSSegmentInfo,
+  WeComPushStatus,
 } from '../types/domain';
 import { formatDateTime } from '../utils/qrDecoder';
 import {
@@ -237,11 +239,16 @@ const SmsComposer: React.FC<SmsComposerProps> = ({
   );
 };
 
-export const SmsView: React.FC = () => {
+interface SmsViewProps {
+  onOpenSystemSettings?: () => void;
+}
+
+export const SmsView: React.FC<SmsViewProps> = ({ onOpenSystemSettings }) => {
   const { t } = useI18n();
   const { pushToast } = useToast();
 
   const [sims, setSims] = useState<SIMSubscription[]>([]);
+  const [wecomStatus, setWecomStatus] = useState<WeComPushStatus | null>(null);
   const [simFilter, setSimFilter] = useState<number | undefined>(undefined);
   const [viewMode, setViewMode] = useState<'threads' | 'boxes'>('threads');
 
@@ -290,6 +297,15 @@ export const SmsView: React.FC = () => {
     try {
       const list = await api.listSmsSims();
       setSims(list);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  const loadWecomStatus = useCallback(async () => {
+    try {
+      const st = await api.getWeComPushStatus();
+      setWecomStatus(st);
     } catch {
       // non-fatal
     }
@@ -368,7 +384,8 @@ export const SmsView: React.FC = () => {
 
   useEffect(() => {
     void loadSims();
-  }, [loadSims]);
+    void loadWecomStatus();
+  }, [loadSims, loadWecomStatus]);
 
   useEffect(() => {
     if (viewMode === 'threads') {
@@ -604,6 +621,26 @@ export const SmsView: React.FC = () => {
           </div>
 
           <div className="row-gap-xs wrap-gap">
+            <button
+              type="button"
+              className={`chip-btn ${wecomStatus?.enabled ? 'active' : ''}`}
+              onClick={() => {
+                if (onOpenSystemSettings) {
+                  onOpenSystemSettings();
+                } else {
+                  void loadWecomStatus();
+                }
+              }}
+              title={
+                wecomStatus
+                  ? `${t('wecomStatusSent', { count: wecomStatus.sentCount })} / ${t('wecomStatusFailed', { count: wecomStatus.failedCount })}`
+                  : t('wecomTitle')
+              }
+            >
+              <BellRing size={13} />
+              <span>{wecomStatus?.enabled ? t('wecomStatusOn') : t('wecomStatusOff')}</span>
+            </button>
+
             <div className="seg-tabs">
               <button
                 type="button"

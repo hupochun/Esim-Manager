@@ -567,6 +567,16 @@ class EsimClient:
     def delete_thread(self, thread_id: int) -> ApiResponse:
         return self.raw_request("DELETE", f"/api/v1/sms/threads/{self._q(thread_id)}")
 
+    def get_wecom_push_status(self) -> ApiResponse:
+        return self.raw_request("GET", "/api/v1/sms/push/wecom/status")
+
+    def test_wecom_push(self, payload: dict[str, Any] | None = None) -> ApiResponse:
+        return self.raw_request(
+            "POST",
+            "/api/v1/sms/push/wecom/test",
+            json_body=payload if payload is not None else {},
+        )
+
     # ------------------------------------------------------------------
     # Calls & Audio (PROJECT.md § 2)
     # ------------------------------------------------------------------
