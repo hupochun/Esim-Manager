@@ -5,6 +5,7 @@
 [简体中文](#项目简介) | [English Quick-Start](#english-quick-start)
 
 ---
+<img width="1470" height="919" alt="image" src="https://github.com/user-attachments/assets/0bb9baa1-6b6c-4ac9-810c-b19654a7c3e6" />
 
 ## 目录
 
